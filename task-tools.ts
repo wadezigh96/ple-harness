@@ -151,7 +151,10 @@ export default function registerTaskTools(pi: ExtensionAPI) {
 		const r = await relay("read_file", { path: p });
 		if (r.truncated) throw new Error(`${p} is ${r.size} bytes, over the 10 MB a read returns; use bash on it`);
 		const buf = Buffer.from(r.content_b64 ?? "", "base64");
-		if (/\.(xlsx|docx|pptx|pdf|zip|png|jpg|jpeg|gif|webp|bmp|ico|gz|tar|7z)$/i.test(p) || buf.subarray(0, 8192).includes(0)) {
+		// Image extensions pi can display (IMAGES) must NOT be blocked here:
+// readOp throwing would blind the agent on drawing/screenshot tasks.
+// detectImageMimeType routes them to pi's image path instead.
+		if (/\.(xlsx|docx|pptx|pdf|zip|bmp|ico|gz|tar|7z|xz|zst|dwg|rvt|parquet|h5|mat|db|xls|doc|ppt|odt|tif|tiff|heic|mp4|mov|bin|exe|dll|so)$/i.test(p) || (!IMAGES[path.extname(p).toLowerCase()] && buf.subarray(0, 8192).includes(0))) {
 			throw new Error(`${p} is a binary file (${buf.length} bytes); reading it raw would flood your context with garbage bytes. Extract its text or data with bash instead (for example python with zipfile/openpyxl for spreadsheets, pdftotext for PDFs, unzip -l for archives) and read the extracted text file.`);
 		}
 		return buf;
@@ -211,7 +214,12 @@ register(
         }),
         execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
             const target = params.path;
-            const maxChars = params.max_chars ?? 20000;
+            // Clamp: unvalidated max_chars (huge/float/negative) could defeat
+            // the cap or crash the extractor's int() parse.
+            const rawMax = Number(params.max_chars ?? 20000);
+            const maxChars = Number.isFinite(rawMax)
+                ? Math.min(100000, Math.max(1000, Math.floor(rawMax)))
+                : 20000;
             const helper = ".inspect_file.py";
             const written = await relay("write_file", { path: helper, content_b64: INSPECT_PY_B64 });
             if (!written.ok) throw new Error(written.error ?? "inspect_file: could not write helper script");

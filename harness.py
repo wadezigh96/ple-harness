@@ -41,6 +41,7 @@ import subprocess
 import tempfile
 from typing import Any
 
+import guards
 import taskbridge
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -79,8 +80,12 @@ NOTE = (
     " container, whose working directory is {workdir}; it has no internet"
     " access. Read the whole instruction and the files it points to, put every"
     " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
+    " check what you wrote. Skeleton-first: within the first third of your"
+    " time, write a complete, valid deliverable file at the exact required"
+    " path (a usable skeleton in the required format, not a placeholder),"
+    " then improve it in place; the harness snapshots it and will not let"
+    " the run end while no non-trivial deliverable exists. When you are"
+    " done, reply with a short summary of what you delivered and where."
 )
 TIME_NOTE = (
     " You have about {minutes} minutes in all; leave time to finish the"
@@ -200,6 +205,7 @@ class Run:
 
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
+    self.loop = guards.LoopGuard()
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -235,6 +241,8 @@ class Run:
       await self.session.log(
           f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
       )
+      if self.loop.observe(str(event.get("toolName")), event.get("args")):
+        await self.session.log(f"guard: loop breaker tripped: {self.loop.tripped}")
     elif kind in ("auto_retry_start", "compaction_start"):
       await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
 
@@ -252,21 +260,110 @@ class Run:
       await self.on_event(event)
 
 
+MAX_REPAIR_CONTINUATIONS = 2
+CHECKPOINT_POLL_SEC = 60
+# Do not start a repair continuation with less than this much time left;
+# the fallback message still has to reach the evaluator.
+REPAIR_MIN_TIME_LEFT_SEC = 240
+
+
+async def manifest(session: taskbridge.Session) -> dict[str, tuple[int, str]]:
+  """Snapshots the task workdir ({path: (size, hash)}); {} on failure."""
+  try:
+    found = await session.exec(guards.MANIFEST_CMD, timeout_sec=15)
+    return guards.parse_manifest(found.get("output") or "")
+  except Exception:
+    return {}
+
+
+async def checkpoint(
+    session: taskbridge.Session,
+    before: dict[str, tuple[int, str]],
+    current: dict[str, tuple[int, str]],
+) -> None:
+  """Copies produced files into .harness-checkpoint/ inside the task dir."""
+  paths = [path for path, _ in guards.deliverables(before, current)]
+  if not paths:
+    return
+  quoted = " ".join("'" + p.replace("'", "'\\''") + "'" for p in paths)
+  try:
+    await session.exec(
+        "mkdir -p .harness-checkpoint && cp --parents -f "
+        + quoted
+        + " .harness-checkpoint/ 2>/dev/null; true",
+        timeout_sec=30,
+    )
+  except Exception:
+    pass
+
+
+async def restore_checkpoint(session: taskbridge.Session) -> None:
+  """Restores checkpointed deliverables over a degraded final state."""
+  try:
+    await session.exec(
+        "cp -rf .harness-checkpoint/. . 2>/dev/null; true", timeout_sec=30
+    )
+    await session.log("guard: restored checkpoint-best deliverables")
+  except Exception:
+    pass
+
+
+async def run_pi(
+    session: taskbridge.Session,
+    argv: list[str],
+    env: dict[str, str],
+    work: pathlib.Path,
+    instruction: str,
+    run: Run,
+) -> Any:
+  """Runs one Pi subprocess, stopping it early if the loop guard trips."""
+  task = asyncio.create_task(
+      taskbridge.run_process(
+          argv,
+          session,
+          env=env,
+          cwd=str(work),
+          on_line=run.on_line,
+          stdin=instruction.encode(),
+          stop_before_sec=STOP_BEFORE_SEC,
+          log_prefix="pi: ",
+      )
+  )
+
+  async def watch_loop() -> None:
+    while not task.done():
+      if run.loop.tripped:
+        task.cancel()
+        return
+      await asyncio.sleep(2)
+
+  watcher = asyncio.create_task(watch_loop())
+  try:
+    return await task
+  except asyncio.CancelledError:
+    await session.log("guard: pi stopped by loop breaker")
+    return None
+  finally:
+    watcher.cancel()
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Pi on a single task and returns the final response.
 
-  Creates an isolated temporary agent home, configures tools and MCP servers to
-  communicate through `taskbridge.Relay`, and feeds the task instruction on
-  standard input.
+  Guarded termination: the workdir is hashed before the run; during the
+  run the best deliverable state is checkpointed; after Pi exits, the
+  submission-existence gate must pass or bounded repair continuations
+  run; a degraded final state is rolled back to the checkpoint; the
+  fallback message lists only files the agent actually produced.
 
   Args:
     session: Active task session.
 
   Returns:
-    The final message produced by Pi.
+    The final message produced by Pi (or the honest fallback).
 
   Raises:
-    RuntimeError: If Pi exits before the model produces any assistant reply.
+    RuntimeError: If Pi exits before any reply AND no deliverable exists.
   """
   with tempfile.TemporaryDirectory(
       prefix="pi-",
@@ -279,7 +376,8 @@ async def solve(session: taskbridge.Session) -> str:
     )
     agent_dir.mkdir()
     work.mkdir()
-    fallback_message = None
+    before = await manifest(session)
+    best_score = guards.checkpoint_score(before, before)
     async with taskbridge.Relay(session) as relay:
       env = relay.env()
       env.update(
@@ -315,39 +413,63 @@ async def solve(session: taskbridge.Session) -> str:
           note(session),
       ]
       run = Run(session, model)
-      done = await taskbridge.run_process(
-          argv,
-          session,
-          env=env,
-          cwd=str(work),
-          on_line=run.on_line,
-          stdin=session.instruction.encode(),
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="pi: ",
-      )
-      # Fallback final message: if Pi's closing model call failed (e.g. a
-      # Cerebras TPM 429 after the deliverables were written), final_message
-      # stays empty and the verifier scores 0 even though the artifact
-      # exists. List what is actually in output/ so the run stays gradable.
-      if not session.final_message:
-        try:
-          found = await session.exec(
-              "find output -type f -printf '%p %s\\n' 2>/dev/null | sort | head -50",
-              timeout_sec=30,
+
+      async def poll_checkpoint() -> None:
+        nonlocal best_score
+        while True:
+          await asyncio.sleep(CHECKPOINT_POLL_SEC)
+          current = await manifest(session)
+          score = guards.checkpoint_score(before, current)
+          if score > best_score:
+            best_score = score
+            await checkpoint(session, before, current)
+            await session.log(f"guard: checkpoint-best updated {score}")
+
+      poller = asyncio.create_task(poll_checkpoint())
+      try:
+        done = await run_pi(session, argv, env, work, session.instruction, run)
+        # Submission-existence gate with bounded repair continuations.
+        for attempt in range(1, MAX_REPAIR_CONTINUATIONS + 1):
+          current = await manifest(session)
+          passed, reason = guards.gate_verdict(before, current)
+          if passed:
+            await session.log(f"guard: existence gate passed ({reason})")
+            break
+          left = session.time_left()
+          if left is not None and left < REPAIR_MIN_TIME_LEFT_SEC:
+            await session.log(
+                f"guard: existence gate failed ({reason}); no time to repair"
+            )
+            break
+          await session.log(
+              f"guard: existence gate failed ({reason}); repair {attempt}"
           )
-          listed = (found.get("output") or "").strip()
-        except Exception:
-          listed = ""
-        if listed:
-          fallback_message = (
-              "Delivered. The agent completed the deliverables below; the "
-              "closing summary call failed on a rate limit, so this message "
-              "was assembled from the output directory:\n" + listed
+          run.loop = guards.LoopGuard()
+          done = await run_pi(
+              session,
+              argv,
+              env,
+              work,
+              session.instruction
+              + "\n\n"
+              + guards.repair_prompt(reason, attempt),
+              run,
           )
-  if not run.replies:
+      finally:
+        poller.cancel()
+      # Checkpoint-best: roll back if the final state degraded.
+      current = await manifest(session)
+      final_score = guards.checkpoint_score(before, current)
+      if best_score > final_score:
+        await restore_checkpoint(session)
+        current = await manifest(session)
+      elif final_score > best_score:
+        await checkpoint(session, before, current)
+      fallback_message = guards.fallback_message(before, current)
+  if not run.replies and not guards.deliverables(before, current):
     raise RuntimeError(
-        f"pi exited with {done.code} before the model answered:"
-        f" {done.stderr[-2000:]}"
+        "pi exited before the model answered and no deliverable exists: "
+        f"{done.stderr[-2000:] if done else 'stopped by loop guard'}"
     )
   return (
       session.final_message
