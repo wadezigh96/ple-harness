@@ -35,17 +35,29 @@ The fix is implemented in `guards.py` and wired into the root harness:
 - **Honest fallback** — the final message names unchanged stubs instead of
   calling them delivered.
 
-Component tests (13 checks, including negative controls: healthy runs pass
+Component tests (16 checks, including negative controls: healthy runs pass
 with no repair; varied calls never trip the loop guard):
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install websockets==15.0.1
-.venv/bin/python test_guards.py   # 13/13 checks passed
+.venv/bin/python test_guards.py   # 16/16 checks passed
 ```
 
-This is component validation, not scored efficacy: no verifier has yet graded
-a guarded run. Stage 2 tests guards enabled vs disabled on matched
-configurations.
+Component checks pass (16/16). Six paired rehearsals provide preliminary
+behavioural evidence; efficacy on scored evaluations remains unmeasured.
+
+### Guards on/off rehearsal (30 Dec 2026)
+
+Six paired rehearsal tasks, one model, matched prompt/limits, hidden-verifier
+scoring. Pre-fix means: guards ON **0.667** vs OFF **0.639**. M1 left its stub
+only with guards off; zero repairs fired with guards on, so attribution is
+uncertain. The clearest signal was a guard failure: all three repairs falsely
+flagged X1's correct 136-byte CSV under the <200-byte stub rule, consuming
+607k input tokens and destroying a correct deliverable (OFF scored 1.0). The
+fix — exempting changed required deliverables from size checks — is in
+`guards.py`; on retest X1 scored 1.0 with zero repairs and 14.8k input tokens.
+The retest is reported separately and is not substituted into the pre-fix
+means above. E5 failed both arms. Stage 2 tests scored efficacy at scale.
 
 ## Entries
 
@@ -87,7 +99,7 @@ Dev entries run locally only; the competition's scored configuration accepts
 submission.yaml   Stage 2 entry (google-cloud route)
 harness.py        root harness with deliverable gate
 guards.py         manifest/gate/checkpoint/loop-guard logic
-test_guards.py    13 component checks incl. negative controls
+test_guards.py    16 component checks incl. negative controls
 entries/
   entry-cerebras/   harness + submission.yaml for the Cerebras route
   entry-gemini/     harness + submission.yaml for the Gemini route
