@@ -72,6 +72,27 @@ check(
     not any(loop2.observe("bash", {"command": f"step {i}"}) for i in range(30)),
 )
 
+# ---------- unit: mandatory checklist / zip validation ----------
+req = guards.required_paths(
+    "Read inputs/data.csv. Produce submission.zip containing report.pdf"
+    " and output/results.xlsx. See template.docx for format.")
+check("required paths extracted, inputs/templates excluded",
+      req == ["submission.zip", "report.pdf", "output/results.xlsx"], str(req))
+fails = guards.checklist_failures(
+    {"missing": ["submission.zip"], "zip_errors": ["submission.zip: bad"],
+     "placeholders": ["report.md"]})
+check("checklist failures named", len(fails) == 3, "; ".join(fails))
+import subprocess as _sp, tempfile as _tf, os as _os, zipfile as _zf
+with _tf.TemporaryDirectory() as _d:
+  with _zf.ZipFile(_os.path.join(_d, "submission.zip"), "w") as z:
+    z.writestr("report.md", "TODO fill this")
+  _r = _sp.run(guards.validate_cmd(["submission.zip", "nope.pdf"]),
+               shell=True, cwd=_d, capture_output=True, text=True)
+  _v = guards.parse_validation(_r.stdout)
+  check("zip validation catches placeholder + missing",
+        _v.get("missing") == ["nope.pdf"]
+        and _v.get("placeholders") == ["submission.zip!report.md"], str(_v))
+
 # ---------- simulated solve() ----------
 FAKE_PI = """#!/usr/bin/env python3
 import json, os, pathlib, sys, time
@@ -168,12 +189,12 @@ async def main() -> None:
 
   session, result, tmp = await run_case("healthy")
   check("healthy run: gate passes, no repair (negative control)",
-        any("existence gate passed" in l for l in session.logs)
+        any("gates passed" in l for l in session.logs)
         and not any("repair" in l for l in session.logs), result[:60])
 
   session, result, tmp = await run_case("nodeleiver")
   check("existence gate forces repair continuation",
-        any("existence gate failed" in l for l in session.logs)
+        any("gate failed" in l for l in session.logs)
         and (tmp / "output/submission.txt").stat().st_size > 1000,
         f"size={(tmp / 'output/submission.txt').stat().st_size}")
 

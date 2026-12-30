@@ -245,3 +245,140 @@ class LoopGuard:
       )
       return True
     return False
+
+
+# ---------- mandatory artifact checklist + submission validation ----------
+# The existence gate proves *something* was produced. These checks prove
+# the *required* things were produced: paths named in the instruction,
+# a readable submission.zip whose members are non-trivial, and no
+# placeholder text in produced text files. This is the verifier-aware
+# layer: it mirrors what a grader checks first (file present? opens?
+# placeholder?) without claiming to judge engineering correctness.
+
+_PATH_RE = re.compile(
+    r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\."
+    r"(?:zip|xlsx|xls|docx|pptx|pdf|csv|json|md|txt|ifc|dwg|dxf|py|yaml|yml))"
+    r"(?![\w-])",
+    re.IGNORECASE,
+)
+# Input-looking paths are not deliverables; only keep paths the
+# instruction frames as outputs, plus any submission.* anywhere.
+_OUTPUT_HINT_RE = re.compile(
+    r"(submission|output|deliver|produce|create|write|save|export|submit)",
+    re.IGNORECASE,
+)
+
+
+def required_paths(instruction: str) -> list[str]:
+  """Deliverable paths named in the instruction (best-effort, deduped)."""
+  found: list[str] = []
+  for match in _PATH_RE.finditer(instruction or ""):
+    path = match.group(1).strip("`'\".,:;)")
+    window = instruction[max(0, match.start() - 160):match.end() + 40]
+    low = path.lower()
+    if any(k in low for k in ("template", "example", "sample", "input")):
+      continue
+    if "submission" in low or _OUTPUT_HINT_RE.search(window):
+      if path not in found:
+        found.append(path)
+  return found[:20]
+
+
+# Shell snippet run inside the task container. argv[1] = JSON list of
+# required paths. Prints one JSON object:
+# {missing: [...], empty: [...], zip_errors: [...], zip_members: {...},
+#  placeholders: [...]}
+VALIDATE_CMD = (
+    "python3 - <<'PY' '__REQUIRED_JSON__'\n"
+    "import json, os, re, sys, zipfile\n"
+    "required = json.loads(sys.argv[1])\n"
+    "out = {'missing': [], 'empty': [], 'zip_errors': [],"
+    " 'zip_members': {}, 'placeholders': []}\n"
+    "PLACE = re.compile(r'\\b(TODO|TBD|XXX|lorem ipsum|placeholder|"
+    "to be completed|insert .* here)\\b', re.I)\n"
+    "def scan_text(name, data):\n"
+    "    try:\n"
+    "        text = data.decode('utf-8', 'strict')\n"
+    "    except UnicodeDecodeError:\n"
+    "        return\n"
+    "    if PLACE.search(text):\n"
+    "        out['placeholders'].append(name)\n"
+    "for path in required:\n"
+    "    if not os.path.isfile(path):\n"
+    "        out['missing'].append(path); continue\n"
+    "    if os.path.getsize(path) == 0:\n"
+    "        out['empty'].append(path); continue\n"
+    "    if path.lower().endswith('.zip'):\n"
+    "        try:\n"
+    "            z = zipfile.ZipFile(path)\n"
+    "            bad = z.testzip()\n"
+    "            members = [i.filename for i in z.infolist() if not i.is_dir()]\n"
+    "            out['zip_members'][path] = members\n"
+    "            if bad or not members:\n"
+    "                out['zip_errors'].append(path + ': ' + (bad or 'no members'))\n"
+    "            for i in z.infolist():\n"
+    "                if not i.is_dir() and i.file_size < 2000000:\n"
+    "                    scan_text(path + '!' + i.filename, z.read(i.filename))\n"
+    "        except Exception as e:\n"
+    "            out['zip_errors'].append(path + ': ' + str(e))\n"
+    "    elif os.path.getsize(path) < 2000000:\n"
+    "        scan_text(path, open(path, 'rb').read())\n"
+    "print(json.dumps(out))\n"
+    "PY"
+)
+
+
+def validate_cmd(required: list[str]) -> str:
+  return VALIDATE_CMD.replace(
+      "__REQUIRED_JSON__", json.dumps(required).replace("'", "'\\''")
+  )
+
+
+def parse_validation(output: str) -> dict[str, Any]:
+  try:
+    raw = json.loads((output or "").strip().splitlines()[-1])
+    return raw if isinstance(raw, dict) else {}
+  except (ValueError, IndexError, AttributeError):
+    return {}
+
+
+def checklist_failures(validation: dict[str, Any]) -> list[str]:
+  """Human-readable failures from a validation result; [] = clean."""
+  failures = []
+  for path in validation.get("missing") or []:
+    failures.append(f"required deliverable missing: {path}")
+  for path in validation.get("empty") or []:
+    failures.append(f"required deliverable is empty: {path}")
+  for err in validation.get("zip_errors") or []:
+    failures.append(f"submission archive invalid: {err}")
+  for name in validation.get("placeholders") or []:
+    failures.append(f"placeholder text left in: {name}")
+  return failures
+
+
+def checklist_prompt(failures: list[str], attempt: int) -> str:
+  items = "\n".join(f"- {f}" for f in failures)
+  return (
+      f"STOP. The harness validated your deliverables against the task"
+      f" instruction (repair attempt {attempt}) and found:\n{items}\n"
+      "Fix exactly these items now with your tools: create the missing"
+      " file(s) at the exact required path(s), make submission.zip a"
+      " valid archive containing the real deliverable files, and replace"
+      " every placeholder with real computed content traced to the task"
+      " inputs. Then re-list the deliverables and verify sizes/contents"
+      " before replying. Do not rewrite parts that already pass."
+  )
+
+
+def improve_prompt(minutes_left: int) -> str:
+  """One verifier-aware iteration when the agent stopped with time left."""
+  return (
+      f"You stopped with about {minutes_left} minutes unused. Early"
+      " stopping was this harness's known failure mode, so use one more"
+      " pass: re-read the task instruction requirement by requirement,"
+      " open your deliverable(s), and check each requirement, number,"
+      " unit, and filename against the inputs. Fix the weakest items"
+      " you find (missing sections, unchecked numbers, wrong units,"
+      " incomplete tables). If everything genuinely checks out, reply"
+      " with the evidence per requirement instead of changing files."
+  )

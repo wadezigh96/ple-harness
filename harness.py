@@ -260,7 +260,7 @@ class Run:
       await self.on_event(event)
 
 
-MAX_REPAIR_CONTINUATIONS = 2
+MAX_REPAIR_CONTINUATIONS = 3
 CHECKPOINT_POLL_SEC = 60
 # Do not start a repair continuation with less than this much time left;
 # the fallback message still has to reach the evaluator.
@@ -428,32 +428,64 @@ async def solve(session: taskbridge.Session) -> str:
       poller = asyncio.create_task(poll_checkpoint())
       try:
         done = await run_pi(session, argv, env, work, session.instruction, run)
-        # Submission-existence gate with bounded repair continuations.
+        # Existence gate + mandatory-artifact checklist, with bounded
+        # repair continuations. Passing existence alone is not enough:
+        # required paths must exist, submission.zip must open with real
+        # members, and no placeholder text may remain.
+        required = guards.required_paths(session.instruction)
+        improved = False
         for attempt in range(1, MAX_REPAIR_CONTINUATIONS + 1):
           current = await manifest(session)
           passed, reason = guards.gate_verdict(before, current)
-          if passed:
-            await session.log(f"guard: existence gate passed ({reason})")
+          failures: list[str] = []
+          if passed and required:
+            try:
+              found = await session.exec(
+                  guards.validate_cmd(required), timeout_sec=60
+              )
+              failures = guards.checklist_failures(
+                  guards.parse_validation(found.get("output") or "")
+              )
+            except Exception as exc:
+              await session.log(f"guard: checklist validation error: {exc}")
+          if passed and not failures:
+            await session.log(f"guard: gates passed ({reason})")
+            # Anti-early-stop: one verifier-aware improvement pass when
+            # the agent finished with substantial time unused.
+            left = session.time_left()
+            if not improved and left is not None and left > 1800:
+              improved = True
+              await session.log(
+                  f"guard: early stop with {int(left // 60)}m left;"
+                  " improvement pass"
+              )
+              run.loop = guards.LoopGuard()
+              done = await run_pi(
+                  session, argv, env, work,
+                  session.instruction + "\n\n"
+                  + guards.improve_prompt(int(left // 60)),
+                  run,
+              )
+              continue
             break
           left = session.time_left()
           if left is not None and left < REPAIR_MIN_TIME_LEFT_SEC:
             await session.log(
-                f"guard: existence gate failed ({reason}); no time to repair"
+                f"guard: gate failed ({reason}; {failures}); no time"
             )
             break
+          prompt = (
+              guards.checklist_prompt(failures, attempt)
+              if passed
+              else guards.repair_prompt(reason, attempt)
+          )
           await session.log(
-              f"guard: existence gate failed ({reason}); repair {attempt}"
+              f"guard: gate failed ({reason}; {failures}); repair {attempt}"
           )
           run.loop = guards.LoopGuard()
           done = await run_pi(
-              session,
-              argv,
-              env,
-              work,
-              session.instruction
-              + "\n\n"
-              + guards.repair_prompt(reason, attempt),
-              run,
+              session, argv, env, work,
+              session.instruction + "\n\n" + prompt, run,
           )
       finally:
         poller.cancel()
