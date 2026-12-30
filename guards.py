@@ -128,16 +128,33 @@ def deliverables(
 def gate_verdict(
     before: dict[str, tuple[int, str]],
     after: dict[str, tuple[int, str]],
+    required: list[str] | None = None,
 ) -> tuple[bool, str]:
   """Submission-existence gate: (passed, human-readable reason).
 
   Passes only when the agent created or modified at least one file and
   the produced set is non-trivial in total size. An untouched stub set
   fails, however plausible the final message sounds.
+
+  Size exemption (30 Dec controlled experiment): when every required
+  deliverable path exists and changed versus the stub state, size alone
+  must not fail the gate -- legitimately small deliverables (a 136-byte
+  clash CSV, a 141-byte selection JSON) were flagged as stubs, forced
+  three repair continuations, and were degraded by them. Content is
+  judged by the checklist validation, not by byte count.
   """
   produced = deliverables(before, after)
   if not produced:
     return False, "no file was created or modified during the run"
+  if required and all(
+      path in after and before.get(path, (None, None))[1] != after[path][1]
+      for path in required
+  ):
+    total = sum(size for _, size in produced)
+    return True, (
+        f"{len(required)} required deliverable(s) changed, "
+        f"{total} bytes produced"
+    )
   total = sum(size for _, size in produced)
   if total < MIN_DELIVERABLE_BYTES:
     return False, (

@@ -436,7 +436,7 @@ async def solve(session: taskbridge.Session) -> str:
         improved = False
         for attempt in range(1, MAX_REPAIR_CONTINUATIONS + 1):
           current = await manifest(session)
-          passed, reason = guards.gate_verdict(before, current)
+          passed, reason = guards.gate_verdict(before, current, required)
           failures: list[str] = []
           if passed and required:
             try:
