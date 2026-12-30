@@ -13,6 +13,40 @@ every route scored **0.000 / 0-of-36 verifier families** — for different,
 diagnosable reasons. This repo holds the real state of that work, not just the
 starting scaffold.
 
+## Stage 2 entry (root)
+
+The repository root is the Stage 2 configuration: `submission.yaml` routes to
+`google-cloud/claude-opus-5-5` (configured, not yet GCP-smoke-tested), with the
+hardened harness (`harness.py`, `task-tools.ts`, `guards.py`) described below.
+Dev entries under `entries/` are the historical campaign routes the writeup
+analyses; they are intentionally left as-run.
+
+## Deliverable-forcing guards (18 Dec 2026)
+
+The writeup's central finding was runs ending with no deliverable attempted.
+The fix is implemented in `guards.py` and wired into the root harness:
+
+- **Deliverable gate** — output manifests are compared by hash; artifact
+  existence and size are checked; up to two repair continuations are forced
+  when required outputs remain missing or unchanged.
+- **Checkpoint-best** — the best output state is preserved and restored if a
+  later step degrades it.
+- **Loop guard** — identical repeated tool calls are interrupted.
+- **Honest fallback** — the final message names unchanged stubs instead of
+  calling them delivered.
+
+Component tests (13 checks, including negative controls: healthy runs pass
+with no repair; varied calls never trip the loop guard):
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install websockets==15.0.1
+.venv/bin/python test_guards.py   # 13/13 checks passed
+```
+
+This is component validation, not scored efficacy: no verifier has yet graded
+a guarded run. Stage 2 tests guards enabled vs disabled on matched
+configurations.
+
 ## Entries
 
 Each entry is a self-contained harness variant differing only in its model route.
@@ -50,6 +84,10 @@ Dev entries run locally only; the competition's scored configuration accepts
 ## Layout
 
 ```
+submission.yaml   Stage 2 entry (google-cloud route)
+harness.py        root harness with deliverable gate
+guards.py         manifest/gate/checkpoint/loop-guard logic
+test_guards.py    13 component checks incl. negative controls
 entries/
   entry-cerebras/   harness + submission.yaml for the Cerebras route
   entry-gemini/     harness + submission.yaml for the Gemini route
